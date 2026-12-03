@@ -23,6 +23,9 @@ class Program
     private static ToolStripMenuItem? moveModeItem;
     private static bool ShowLiveView => alwaysShowCamera || moveMode;
 
+    // How long the camera may deliver no frames before it is closed and reopened
+    private const int StallTimeoutMs = 5000;
+
     // Multiplier on the motion threshold for each sensitivity level (higher = needs more motion)
     private static readonly double[] SensitivityMultipliers = [4, 2, 1, 0.5, 0.25];
 
@@ -257,6 +260,11 @@ class Program
         return new VideoCapture(index);
     }
 
+    // Not capture.Read(): that reports success whenever the Mat is non-empty, so with a reused buffer a camera
+    // that has stopped delivering frames (e.g. after the PC sleeps) looks like an endless run of identical frames.
+    static bool ReadFrame(VideoCapture capture, Mat frame) =>
+        capture.Grab() && capture.Retrieve(frame) && !frame.Empty();
+
     // Sets (or clears, with null) the status text over the live view; safe from any thread
     static void SetLiveMessage(string? message)
     {
@@ -316,18 +324,22 @@ class Program
 
                 SetCameraState(true);
                 bool hasPrevious = false;
-                int failedReads = 0;
+                long failingSince = -1;  // TickCount64 of the first failed read in the current run of failures
 
                 // Runs until paused, the camera is switched, or the camera stops delivering frames
                 while (!isPaused && index == cameraIndex)
                 {
-                    if (!capture.Read(frame) || frame.Empty())
+                    if (!ReadFrame(capture, frame))
                     {
-                        if (++failedReads >= 30) break;  // About a second of nothing: treat as disconnected
+                        // Timed, not counted: a failed read returns at once on some backends but takes a second on DirectShow.
+                        // Generous, because a camera can take a couple of seconds to deliver its first frame after opening.
+                        long now = Environment.TickCount64;
+                        if (failingSince < 0) failingSince = now;
+                        if (now - failingSince >= StallTimeoutMs) break;  // Treat as disconnected and reopen
                         await Task.Delay(30);
                         continue;
                     }
-                    failedReads = 0;
+                    failingSince = -1;
 
                     // Update the always-on view with the full-size color frame
                     if (ShowLiveView) UpdateLiveView(frame);
@@ -520,23 +532,21 @@ class Program
 
         for (int i = 0; i < 100; i++)  // Display the video feed for ~5 seconds at 20 FPS
         {
-            capture.Read(frame);
-            if (!frame.Empty())
-            {
-                // Convert Mat to Bitmap
-                bitmap?.Dispose();  // Dispose the previous bitmap
-                bitmap = OpenCvSharp.Extensions.BitmapConverter.ToBitmap(frame);
+            if (!ReadFrame(capture, frame)) break;  // Camera stopped: close the popup, the capture loop reconnects
 
-                // Update the PictureBox on the UI thread
-                videoFeedBox.Invoke((MethodInvoker)(() =>
-                {
-                    videoFeedBox.Image?.Dispose();  // Dispose the previous image
-                    videoFeedBox.Image = bitmap;   // Assign the new frame
-                    videoFeedForm.TopMost = true;
-                    videoFeedForm.Refresh();
-                    Application.DoEvents();
-                }));
-            }
+            // Convert Mat to Bitmap
+            bitmap?.Dispose();  // Dispose the previous bitmap
+            bitmap = OpenCvSharp.Extensions.BitmapConverter.ToBitmap(frame);
+
+            // Update the PictureBox on the UI thread
+            videoFeedBox.Invoke((MethodInvoker)(() =>
+            {
+                videoFeedBox.Image?.Dispose();  // Dispose the previous image
+                videoFeedBox.Image = bitmap;   // Assign the new frame
+                videoFeedForm.TopMost = true;
+                videoFeedForm.Refresh();
+                Application.DoEvents();
+            }));
 
             Task.Delay(50).Wait();  // 20 FPS
         }
